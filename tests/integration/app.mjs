@@ -1182,6 +1182,11 @@ await dr.tool('evaluate_script', { pageId: await pageId(dr), function: '() => { 
 await dr.tool('new_page', { url: `${base}/delta-2` });
 // The page id the agent knows for /delta (the server gives new ids after the restart).
 const deltaIdBefore = +((await dr.tool('list_pages')).text.match(/^(\d+):.*\/delta\b(?!-)/m)?.[1] ?? 0);
+// A session with the blank start tab and one page of the agent.
+const zr = client('zeta');
+await zr.initialize();
+await zr.tool('new_page', { url: `${base}/zeta` });
+const szBefore = (await state()).sessions.find(s => s.project === 'zeta');
 const sdBefore = (await state()).sessions.find(s => s.project === 'epsilon');
 await control(`select ${sdBefore.id}`);
 await sleep(1200);
@@ -1194,6 +1199,19 @@ let sdAfter;
 for (let i = 0; i < 30 && !sdAfter?.tabs.every(t => t.url); i++) { await sleep(100); sdAfter = (await state()).sessions.find(s => s.id === sdBefore.id); }
 check(sdAfter && sdAfter.tabs.map(t => t.url.replace(base, '')).join(',') === '/delta,/delta-2' && sdAfter.tabs[1].active,
   'app restart: the session comes back with its tabs at once', JSON.stringify(sdAfter?.tabs.map(t => [t.url, t.active])));
+// The restored blank start tab stays hidden when the user closes the page.
+const zs = async () => (await state()).sessions.find(s => s.id === szBefore.id);
+const zAfter = await zs();
+check(zAfter?.tabs.length === 2 && zAfter.tabs.find(t => t.isBlank)?.inactive && !zAfter.tabs.find(t => !t.isBlank)?.inactive,
+  'app restart: the blank start tab stays hidden, the page is the front tab', JSON.stringify(zAfter?.tabs.map(t => [t.url, t.inactive])));
+await control(`select ${szBefore.id}`);
+await control(`closetab ${szBefore.id}`);
+await sleep(500);
+const zst = await state();
+const zClosed = zst.sessions.find(s => s.id === szBefore.id);
+check(zClosed?.tabs.length === 1 && zClosed.tabs[0].isBlank && zClosed.tabs[0].inactive && zst.selected !== szBefore.id,
+  'app restart: after the user closes the page, no empty tab shows', JSON.stringify({ tabs: zClosed?.tabs.map(t => [t.url, t.inactive]), selected: zst.selected === szBefore.id }));
+await zr.close();
 await control(`select ${sdBefore.id}`);
 const tlFrontAfter = (await state()).sessions.find(s => s.id === sdBefore.id).timeline.map(x => x.id);
 check(tlFront.length && tlFrontAfter.join() === tlFront.join(), 'app restart: the front tab keeps its own timeline', JSON.stringify([tlFront, tlFrontAfter]));

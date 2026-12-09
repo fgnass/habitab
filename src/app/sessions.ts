@@ -1326,7 +1326,8 @@ export class SessionManager {
       const tab = i === 0 ? s.tabs[0] : await this.createTab(s, t.url, false);
       for (const step of steps) if (step.tab === t.index) s.timeline.push({ ...step, tab: tab.id });
       // The browser's blank first tab takes a saved page: it shows at once.
-      if (i === 0) { tab.placeholder = undefined; tab.view.webContents.loadURL(t.url).catch(() => {}); }
+      // A saved blank start tab stays hidden.
+      if (i === 0 && t.url !== 'about:blank') { tab.placeholder = undefined; tab.view.webContents.loadURL(t.url).catch(() => {}); }
       if (t.usedAt !== undefined) tab.usedAt = t.usedAt;
       if (t.own) tab.own = true;
       // Older saves have the agent's size as fixedSize.
@@ -1337,6 +1338,7 @@ export class SessionManager {
       } else if (t.emulation) this.emulate(tab, t.emulation);
       if (t.active) s.active = tab;
     }
+    if (s.active?.placeholder) s.active = s.tabs.findLast(t => !t.placeholder) ?? s.active;
     s.timeline.sort((a, b) => a.id - b.id);
     for (const t of s.tabs) if (isActiveTab(s, t)) this.thumbSoon(s, 800, t);
   }
