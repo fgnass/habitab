@@ -115,6 +115,12 @@ export interface Tab {
   gone?: string;
   /** The tab left the session (closed, or removed because its contents did not close, see closeTab). */
   closed?: boolean;
+  /**
+   * The blank tab every browser starts with (see ensureBrowser), until it loads
+   * a page. It never shows as active: after a close it must not take the place
+   * of the closed tab as an empty page. The agent can still use it.
+   */
+  placeholder?: boolean;
   /** The first close of the tab was asked for then (see closeTab). */
   closeAt?: number;
   /** Small JPEG of the tab for the sidebar (data URL). */
@@ -384,6 +390,7 @@ export function newProblems(s: Session, t: Tab): number {
 }
 
 export function isActiveTab(s: Session, t: Tab): boolean {
+  if (t.placeholder) return false;
   if (t === s.active) return true;
   const url = t.view.webContents.isDestroyed() ? '' : t.view.webContents.getURL();
   return !!url && url !== 'about:blank' && s.uses - t.usedAt < ACTIVE_USES;
@@ -595,7 +602,7 @@ export class SessionManager {
       const ses = electronSession.fromPartition(s.partition);
       if (shared && taken) await copyCookies(electronSession.fromPartition(shared), ses);
       this.configureSession(ses, s);
-      await this.createTab(s, 'about:blank', false);
+      await this.createTab(s, 'about:blank', false, undefined, true);
       s.steps?.close();
       s.steps = !s.codexThread ? new StepDetector({
         start: st => { log(`session ${s.id} step: ${st.tool}`); this.toolStart(s, st.tool, st.summary); },
@@ -743,7 +750,7 @@ export class SessionManager {
     });
   }
 
-  async createTab(s: Session, url: string, activate: boolean, webContents?: WebContents): Promise<Tab> {
+  async createTab(s: Session, url: string, activate: boolean, webContents?: WebContents, placeholder?: boolean): Promise<Tab> {
     const view = new WebContentsView({
       webPreferences: { partition: s.partition, backgroundThrottling: false, sandbox: true, contextIsolation: true },
       ...(webContents ? { webContents } : {}),
@@ -766,8 +773,13 @@ export class SessionManager {
       } as any;
     });
     wc.on('page-title-updated', () => this.onChange());
-    wc.on('did-navigate', () => {
+    wc.on('did-navigate', (_e, navUrl) => {
       this.setTargetUrl(tab, '');
+      if (tab.placeholder && navUrl && navUrl !== 'about:blank') {
+        tab.placeholder = undefined;
+        this.fixSelection();
+        this.onLayout();
+      }
       // A new page runs its animation (page-preload.ts starts without a hold).
       tab.gpuPaused = undefined;
       tab.gone = tab.hungSince = undefined;
@@ -806,7 +818,7 @@ export class SessionManager {
       if (method === 'Log.entryAdded' && params.entry?.level === 'error' && params.entry.source === 'network') this.addProblem(wc.id, { text: params.entry.text, source: params.entry.url });
     });
     const { targetInfo } = await wc.debugger.sendCommand('Target.getTargetInfo') as any;
-    const tab: Tab = { id: wc.id, view, targetId: targetInfo.targetId, agentInputs: 0, agentInputAt: 0, usedAt: s.uses, problems: [] };
+    const tab: Tab = { id: wc.id, view, targetId: targetInfo.targetId, agentInputs: 0, agentInputAt: 0, usedAt: s.uses, problems: [], ...(placeholder ? { placeholder } : {}) };
     void this.cdp(tab, 'Log.enable');
     // navigator.userAgentData like the headers. Not awaited: before the first
     // navigation the command only answers once the page exists. The override
@@ -988,7 +1000,7 @@ export class SessionManager {
     if (s.shotTab === tab) s.shotTab = undefined;
     // The view has no webContents any more. Nothing must point at the tab
     // before the next layout (closeDevtools runs one).
-    if (s.active === tab) s.active = s.tabs[s.tabs.length - 1];
+    if (s.active === tab) s.active = s.tabs.findLast(t => !t.placeholder) ?? s.tabs[s.tabs.length - 1];
     try { this.win.contentView.removeChildView(tab.view); } catch {}
     if (s.devtoolsTab === tab) this.closeDevtools(s);
     this.fixSelection();
@@ -1095,8 +1107,9 @@ export class SessionManager {
    * has none, the most recently used session with tabs takes its place.
    */
   fixSelection(): void {
-    if (this.sessions.get(this.selected ?? '')?.tabs.length) return;
-    const withTabs = [...this.sessions.values()].filter(s => s.tabs.length);
+    const shown = (s?: Session) => !!s?.tabs.some(t => !t.placeholder);
+    if (shown(this.sessions.get(this.selected ?? ''))) return;
+    const withTabs = [...this.sessions.values()].filter(shown);
     const recent = (s: Session) => Math.max(s.lastActivity ?? 0, s.lastInteraction ?? 0);
     this.selected = withTabs.sort((a, b) => recent(b) - recent(a))[0]?.id;
   }
@@ -1312,7 +1325,8 @@ export class SessionManager {
       // The browser starts with one blank tab: it becomes the first one.
       const tab = i === 0 ? s.tabs[0] : await this.createTab(s, t.url, false);
       for (const step of steps) if (step.tab === t.index) s.timeline.push({ ...step, tab: tab.id });
-      if (i === 0) tab.view.webContents.loadURL(t.url).catch(() => {});
+      // The browser's blank first tab takes a saved page: it shows at once.
+      if (i === 0) { tab.placeholder = undefined; tab.view.webContents.loadURL(t.url).catch(() => {}); }
       if (t.usedAt !== undefined) tab.usedAt = t.usedAt;
       if (t.own) tab.own = true;
       // Older saves have the agent's size as fixedSize.

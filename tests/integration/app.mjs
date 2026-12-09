@@ -1009,6 +1009,27 @@ check(!(await state()).sessions.find(s => s.id === sb.id).nav.emulation && vpa?.
   await z.close();
 }
 
+// The blank tab every browser starts with stays hidden when the user closes the agent's tab.
+{ const pl = client('placeholder-tab');
+  await pl.initialize();
+  await pl.tool('new_page', { url: `${base}/pl1` });
+  const ps = async () => (await state()).sessions.find(s => s.projectPath.endsWith('placeholder-tab'));
+  const before = await ps();
+  check(before.tabs.length === 2 && before.tabs.find(t => t.isBlank)?.inactive, 'the blank start tab is inactive next to the agent\'s tab', JSON.stringify(before.tabs.map(t => [t.url, t.inactive])));
+  await control(`select ${before.id}`);
+  await control(`closetab ${before.id}`);
+  await sleep(500);
+  const st = await state();
+  const after = st.sessions.find(s => s.id === before.id);
+  check(after.tabs.length === 1 && after.tabs[0].isBlank && after.tabs[0].inactive && st.selected !== before.id, 'after the close the blank start tab does not take the place of the closed tab', JSON.stringify({ tabs: after.tabs.map(t => [t.url, t.inactive]), selected: st.selected === before.id }));
+  check((await pl.tool('list_pages')).text.includes('about:blank'), 'the agent still has the blank tab');
+  await pl.tool('navigate_page', { pageId: await pageId(pl), url: `${base}/pl2` });
+  await sleep(300);
+  const shown = (await ps()).tabs[0];
+  check(shown.url.endsWith('/pl2') && !shown.inactive, 'the blank tab shows as soon as the agent loads a page in it', JSON.stringify(shown));
+  await pl.close();
+}
+
 // Debugger pause: high CPU shows a hint; the user's input pauses the agent's
 // debugger (project option), the agent's next work in the tab turns it on again.
 { const d = client('dbg-rule');
