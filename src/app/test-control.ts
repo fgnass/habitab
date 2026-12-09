@@ -55,6 +55,17 @@ export function attach(m: SessionManager, ui: { win: BaseWindow; select: (id: st
       // Like closetab, but the contents never finishes the close (as a contents stuck in Chromium).
       else if (cmd === 'closestuck' && s?.active) { const wc = s.active.view.webContents; wc.close = () => {}; m.closeTab(s, s.active, 'test'); }
       else if (cmd === 'remove' && s) m.remove(s);
+      // The port of the session's CDP proxy (raw CDP like an agent's client, without chrome-devtools-mcp).
+      else if (cmd === 'proxyport' && s) out({ proxyPort: s.proxy?.port });
+      // The color of the active tab's picture at (x, y) in CSS pixels, as the user sees it: `pixel <id> x y`.
+      else if (cmd === 'pixel' && s?.active) {
+        const wc = s.active.view.webContents, x = Number(arg), y = Number(rest[0]);
+        void wc.capturePage().then(img => {
+          const scale = img.getSize().width / s.active!.view.getBounds().width;
+          const b = img.crop({ x: Math.round(x * scale), y: Math.round(y * scale), width: 1, height: 1 }).toBitmap();
+          out({ pixel: [b[2], b[1], b[0]] });
+        }, e => out({ pixel: null, error: e.message }));
+      }
       // Runs a script in one of the app's own views (e.g. \`ui timeline <js>\`), in the selected session's DevTools, or in its page (`ui page <js>`, not through the CDP proxy).
       else if (cmd === 'ui') { const v = view(id); if (v) void v.webContents.executeJavaScript([arg, ...rest].join(' ')).then(r => out({ ui: id, result: r }), e => out({ ui: id, error: e.message })); }
       // Like the page context menu's "Send Element to Agent…" at (x, y).

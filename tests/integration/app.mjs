@@ -132,6 +132,8 @@ const page = http.createServer((req, res) => {
     <button style="position:fixed;inset:0" onclick="navigator.share({ title: 'T', text: 'Hello', url: '/x', files: [new File(['hi'], 'a.txt', { type: 'text/plain' })] }).then(() => window.r = 'resolved', e => window.r = e.name)">Share</button>`);
   // A full-page link that opens a new tab.
   if (req.url === '/blank-link') return res.end('<title>Blank link</title><a target=_blank href="/opened" style="position:fixed;inset:0">Open</a>');
+  // 40 bands of 100 px; band i is rgb(i * 6, 255 - i * 6, 128): its red value tells which part of the page shows.
+  if (req.url === '/bands') return res.end(`<title>Bands</title><body style="margin:0">${Array.from({ length: 40 }, (_, i) => `<div style="height:100px;background:rgb(${i * 6},${255 - i * 6},128)"></div>`).join('')}</body>`);
   if (req.url === '/headers') return res.end(`sent-ua=${req.headers['user-agent']} | sent-ch=${req.headers['sec-ch-ua']}`);
   res.end(`<!doctype html><title>Page ${req.url}</title><h1>${req.url}</h1>
     <button id=p onclick="window.open('/popup','_blank')">Popup</button>
@@ -193,6 +195,40 @@ const par = await Promise.all([
   ...[1, 2, 3].map(i => b.tool('take_screenshot', { pageId: pb })),
 ]);
 check(par.every(r => !r.isError), 'parallel screenshots in visible and hidden session', `${Date.now() - t0} ms`);
+
+// Two screenshots beyond the viewport of a tab at the same time (an agent
+// tries again while the first one waits for frames) must not break the
+// page's compositor: it would show an old scroll position and white.
+{ const sc = client('beyond-shots');
+  await sc.initialize();
+  await sc.tool('navigate_page', { pageId: await pageId(sc), url: `${base}/bands` });
+  const s = await sessionOf(sc);
+  await control(`select ${s.id}`);
+  const n = events.length;
+  await control(`proxyport ${s.id}`);
+  const port = events.slice(n).find(e => e.proxyPort)?.proxyPort;
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/browser/${s.id}`);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  let nextId = 1;
+  const waiting = new Map();
+  ws.onmessage = e => { const m = JSON.parse(e.data); waiting.get(m.id)?.(m); waiting.delete(m.id); };
+  const cdp = (method, params = {}, sessionId) => new Promise(r => { const id = nextId++; waiting.set(id, r); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+  const target = (await cdp('Target.getTargets')).result.targetInfos.find(t => t.url.endsWith('/bands'));
+  const sid = (await cdp('Target.attachToTarget', { targetId: target.targetId, flatten: true })).result.sessionId;
+  const { cssContentSize: size } = (await cdp('Page.getLayoutMetrics', {}, sid)).result;
+  const full = () => cdp('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width: size.width, height: size.height, scale: 1 }, captureBeyondViewport: true }, sid);
+  const shots = await Promise.all([full(), full()]);
+  check(shots.every(r => r.result?.data), 'two screenshots beyond the viewport at the same time both get a picture', JSON.stringify(shots.map(r => r.error ?? 'ok')));
+  const y = (await cdp('Runtime.evaluate', { expression: 'scrollTo(0, 1000), scrollY', returnByValue: true }, sid)).result.result.value;
+  await sleep(500);
+  const m = events.length;
+  await control(`pixel ${s.id} 100 10`);
+  let px;
+  for (let i = 0; i < 50 && !px; i++) { px = events.slice(m).find(e => 'pixel' in e)?.pixel; if (!px) await sleep(100); }
+  check(y === 1000 && px?.[0] === 60, 'after them the page shows where it is scrolled to', JSON.stringify({ scrollY: y, pixel: px, expected: [60, 195, 128] }));
+  ws.close();
+  await sc.close();
+}
 
 // new_page / close_page and popups with opener
 const np = await a.tool('new_page', { url: `${base}/second` });

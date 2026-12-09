@@ -55,6 +55,8 @@ export class SessionProxy {
   private sockets = new Set<WebSocket>();
   private connections = 0;
   private debuggerSwitches = new Set<(targetId: string, on: boolean) => Promise<void>>();
+  /** Per tab: the screenshot beyond the viewport that is still open; it ends when it has its answer. */
+  private beyondShots = new Map<string, Promise<void>>();
   port = 0;
 
   constructor(private hooks: ProxyHooks) {
@@ -142,6 +144,8 @@ export class SessionProxy {
     const debuggerSetup = new Map<string, Map<string, unknown>>(); // CDP session id -> Debugger.* method -> params
     const debuggerOff = new Set<string>();           // tab target ids
     const answers = new Map<number, () => void>();
+    /** Screenshots beyond the viewport of this connection without an answer: tab target id -> their ends. */
+    const openShots = new Map<string, Set<() => void>>();
     let privateId = PRIVATE_ID;
 
     const toClient = (m: unknown) => { if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(m)); };
@@ -165,6 +169,21 @@ export class SessionProxy {
       answers.set(id, resolve);
       toUpstream({ id, method, params, sessionId });
     });
+    /** Takes a screenshot of a tab for the client; `end` runs when it has its answer. */
+    const capture = async (msg: any, page: string, end?: () => void) => {
+      const { id, params = {}, sessionId } = msg;
+      // A page shown smaller (emulation scale): the agent's session knows
+      // nothing of the scale and would capture the smaller view. The app's
+      // session set it, so it takes the screenshot in the viewport's own size.
+      if (ownSessions.get(sessionId) === page && h.inputScale(page) !== 1) {
+        try {
+          const r = await h.screenshot(page, params);
+          if (r) { end?.(); return reply(id, r, sessionId); }
+        } catch (e: any) { end?.(); return fail(id, String(e?.message ?? e), sessionId); }
+      }
+      if (end) filters.set(id, m => { end(); return m; });
+      toUpstream(msg);
+    };
     const switchDebugger = async (targetId: string, on: boolean) => {
       if (debuggerOff.has(targetId) === !on) return;
       if (on) debuggerOff.delete(targetId); else debuggerOff.add(targetId);
@@ -179,7 +198,11 @@ export class SessionProxy {
     upstream.on('open', () => { for (const m of queue.splice(0)) upstream.send(m); });
     upstream.on('close', () => client.close());
     upstream.on('error', () => client.close());
-    client.on('close', () => { this.sockets.delete(client); this.debuggerSwitches.delete(switchDebugger); upstream.close(); });
+    /** Ends the open screenshots of a tab (all tabs: undefined), e.g. when it closes: they get no answer any more. */
+    const endShots = (targetId?: string) => {
+      for (const [t, ends] of openShots) if (targetId === undefined || t === targetId) { for (const end of ends) end(); openShots.delete(t); }
+    };
+    client.on('close', () => { this.sockets.delete(client); this.debuggerSwitches.delete(switchDebugger); upstream.close(); endShots(); });
 
     upstream.on('message', data => {
       const msg = JSON.parse(String(data));
@@ -201,6 +224,7 @@ export class SessionProxy {
         case 'Target.targetDestroyed':
         case 'Target.targetCrashed':
           if (!ownTargets.has(p.targetId)) return;
+          endShots(p.targetId);
           break;
         case 'Target.attachedToTarget':
           if (!own(p.targetInfo)) {
@@ -278,14 +302,29 @@ export class SessionProxy {
         if (await h.agentEmulation(page, method === 'Emulation.clearDeviceMetricsOverride' ? null : params)) return reply(id, {}, sessionId);
       }
 
-      // A page shown smaller (emulation scale): the agent's session knows
-      // nothing of the scale and would capture the smaller view. The app's
-      // session set it, so it takes the screenshot in the viewport's own size.
-      if (method === 'Page.captureScreenshot' && page && ownSessions.get(sessionId) === page && h.inputScale(page) !== 1) {
-        try {
-          const r = await h.screenshot(page, params);
-          if (r) return reply(id, r, sessionId);
-        } catch (e: any) { return fail(id, String(e?.message ?? e), sessionId); }
+      if (method === 'Page.captureScreenshot' && page) {
+        // Two screenshots beyond the viewport of a tab at the same time break
+        // its compositor (Chromium): the page shows an old scroll position,
+        // white where it scrolled to, until its viewport changes. They come
+        // when one waits for frames that do not come (window not on screen)
+        // and the agent tries again. So: one at a time per tab; the next one
+        // waits for the answer of the one before. Other commands go on.
+        if (!params.captureBeyondViewport) return capture(msg, page);
+        const before = this.beyondShots.get(page);
+        let end!: () => void;
+        const mine = new Promise<void>(resolve => {
+          end = () => {
+            resolve();
+            openShots.get(page)?.delete(end);
+            if (this.beyondShots.get(page) === mine) this.beyondShots.delete(page);
+          };
+        });
+        this.beyondShots.set(page, mine);
+        if (!openShots.has(page)) openShots.set(page, new Set());
+        openShots.get(page)!.add(end);
+        if (!before) return capture(msg, page, end);
+        void before.then(() => capture(msg, page, end));
+        return;
       }
 
       // Electron has no browser window per tab. Window calls map to the
