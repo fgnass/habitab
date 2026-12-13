@@ -55,8 +55,8 @@ export class SessionProxy {
   private sockets = new Set<WebSocket>();
   private connections = 0;
   private debuggerSwitches = new Set<(targetId: string, on: boolean) => Promise<void>>();
-  /** Per tab: the screenshot beyond the viewport that is still open; it ends when it has its answer. */
-  private beyondShots = new Map<string, Promise<void>>();
+  /** Per tab: the last screenshot that is still open; it ends when it has its answer. */
+  private shots = new Map<string, Promise<void>>();
   port = 0;
 
   constructor(private hooks: ProxyHooks) {
@@ -144,7 +144,7 @@ export class SessionProxy {
     const debuggerSetup = new Map<string, Map<string, unknown>>(); // CDP session id -> Debugger.* method -> params
     const debuggerOff = new Set<string>();           // tab target ids
     const answers = new Map<number, () => void>();
-    /** Screenshots beyond the viewport of this connection without an answer: tab target id -> their ends. */
+    /** Screenshots of this connection without an answer: tab target id -> their ends. */
     const openShots = new Map<string, Set<() => void>>();
     let privateId = PRIVATE_ID;
 
@@ -303,23 +303,24 @@ export class SessionProxy {
       }
 
       if (method === 'Page.captureScreenshot' && page) {
-        // Two screenshots beyond the viewport of a tab at the same time break
-        // its compositor (Chromium): the page shows an old scroll position,
-        // white where it scrolled to, until its viewport changes. They come
-        // when one waits for frames that do not come (window not on screen)
-        // and the agent tries again. So: one at a time per tab; the next one
-        // waits for the answer of the one before. Other commands go on.
-        if (!params.captureBeyondViewport) return capture(msg, page);
-        const before = this.beyondShots.get(page);
+        // A screenshot beyond the viewport of a tab at the same time as another
+        // screenshot of it (beyond the viewport or not) breaks its compositor
+        // (Chromium): the page shows an old scroll position, white where it
+        // scrolled to, until its viewport changes. They come when one waits
+        // for frames that do not come (window not on screen) and the agent
+        // tries again, with or without fullPage. So: one screenshot at a time
+        // per tab; the next one waits for the answer of the one before. Other
+        // commands go on.
+        const before = this.shots.get(page);
         let end!: () => void;
         const mine = new Promise<void>(resolve => {
           end = () => {
             resolve();
             openShots.get(page)?.delete(end);
-            if (this.beyondShots.get(page) === mine) this.beyondShots.delete(page);
+            if (this.shots.get(page) === mine) this.shots.delete(page);
           };
         });
-        this.beyondShots.set(page, mine);
+        this.shots.set(page, mine);
         if (!openShots.has(page)) openShots.set(page, new Set());
         openShots.get(page)!.add(end);
         if (!before) return capture(msg, page, end);

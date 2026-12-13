@@ -226,6 +226,19 @@ check(par.every(r => !r.isError), 'parallel screenshots in visible and hidden se
   let px;
   for (let i = 0; i < 50 && !px; i++) { px = events.slice(m).find(e => 'pixel' in e)?.pixel; if (!px) await sleep(100); }
   check(y === 1000 && px?.[0] === 60, 'after them the page shows where it is scrolled to', JSON.stringify({ scrollY: y, pixel: px, expected: [60, 195, 128] }));
+  // The same with a screenshot of the viewport only next to the one beyond it
+  // (an agent tries again without fullPage).
+  await cdp('Runtime.evaluate', { expression: 'scrollTo(0, 0)' }, sid);
+  await sleep(300);
+  const mixed = await Promise.all([full(), cdp('Page.captureScreenshot', { format: 'png' }, sid)]);
+  check(mixed.every(r => r.result?.data), 'a screenshot beyond the viewport and one of the viewport at the same time both get a picture', JSON.stringify(mixed.map(r => r.error ?? 'ok')));
+  const y2 = (await cdp('Runtime.evaluate', { expression: 'scrollTo(0, 2000), scrollY', returnByValue: true }, sid)).result.result.value;
+  await sleep(500);
+  const m2 = events.length;
+  await control(`pixel ${s.id} 100 10`);
+  let px2;
+  for (let i = 0; i < 50 && !px2; i++) { px2 = events.slice(m2).find(e => 'pixel' in e)?.pixel; if (!px2) await sleep(100); }
+  check(y2 === 2000 && px2?.[0] === 120, 'after them the page shows where it is scrolled to (mixed)', JSON.stringify({ scrollY: y2, pixel: px2, expected: [120, 135, 128] }));
   ws.close();
   await sc.close();
 }
