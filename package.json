@@ -8,7 +8,7 @@
   "private": true,
   "license": "MIT",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs && node scripts/build-speech-helper.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs && node scripts/build-helpers.mjs",
     "start": "npm run build && electron .",
     "preview": "npm run build && node tests/integration/showcase.mjs",
     "test": "npm run build && node --test dist/tests/unit/*.test.js",
@@ -19,7 +19,14 @@
   "build": {
     "appId": "dev.habitab.Habitab",
     "productName": "Habitab",
-    "protocols": [{ "name": "Habitab", "schemes": ["habitab"] }],
+    "protocols": [
+      {
+        "name": "Habitab",
+        "schemes": [
+          "habitab"
+        ]
+      }
+    ],
     "files": [
       "dist/**",
       "package.json",
@@ -46,12 +53,17 @@
       "target": "nsis"
     },
     "asar": false,
+    "electronFuses": {
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false
+    },
     "directories": {
       "output": "release"
     }
   },
   "dependencies": {
     "jsonc-parser": "^3.3.1",
+    "tldts": "^7.6.8",
     "ws": "^8.22.0"
   },
   "devDependencies": {

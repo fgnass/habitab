@@ -1,6 +1,6 @@
 // Habitab app: one window with the session list on the left and the real
 // Chromium view of the selected session on the right, DevTools docked.
-import { app, BaseWindow, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, ShareMenu, shell, systemPreferences, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, screen, ShareMenu, shell, systemPreferences, WebContentsView } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -9,6 +9,8 @@ import { installLauncher } from '../installer/installer';
 import { desktopEnv, installDesktopEntry } from '../shared/platform';
 import { prefs, setPrefs, SidebarMode, sidebarMode } from './prefs';
 import { Session, SessionManager, SiteAccess, Tab } from './sessions';
+import { Autofill } from './autofill';
+import { pointerIsAt } from './native-input';
 import { nearestModel, SpeechEvent, SpeechService } from './speech';
 import type { Download } from './downloads';
 import { uiState } from './ui-state';
@@ -69,7 +71,9 @@ process.on('uncaughtException', e => reportError('uncaughtException', e));
 process.on('unhandledRejection', e => reportError('unhandledRejection', e));
 
 let win: BaseWindow;
-let sidebar: WebContentsView, topbar: WebContentsView, empty: WebContentsView, responsive: WebContentsView, splitter: WebContentsView, annotator: WebContentsView, status: WebContentsView, timeline: WebContentsView, link: WebContentsView, find: WebContentsView;
+let sidebar: WebContentsView, topbar: WebContentsView, empty: WebContentsView, responsive: WebContentsView, splitter: WebContentsView, annotator: WebContentsView, status: WebContentsView, timeline: WebContentsView, link: WebContentsView, find: WebContentsView, autofillView: WebContentsView;
+/** The list of logins saved in Chrome below a login field of the page. */
+let autofill: Autofill;
 /** Height the status line needs (it reports it). */
 let statusHeight = STATUSBAR;
 /** Marking mode: the annotator overlay lies over the selected page. */
@@ -270,6 +274,12 @@ function layout(): void {
     find.setBounds({ x: b.x + b.width - Math.min(FIND_W, b.width) - 12, y: b.y + 8, width: Math.min(FIND_W, b.width), height: FIND_H });
   } else find.setBounds({ x: 0, y: 0, width: 1, height: 1 });
   order.push(find);
+  // The saved logins below the login field of the front page, over everything of the page.
+  const fillBounds = sel && !annotating && !timelinePreview ? autofill.bounds() : null;
+  if (!fillBounds && autofill.isOpen) autofill.close();
+  autofillView.setVisible(!!fillBounds);
+  autofillView.setBounds(fillBounds ?? { x: 0, y: 0, width: 1, height: 1 });
+  order.push(autofillView);
   for (const v of order) if (v.webContents && !v.webContents.isDestroyed()) win.contentView.addChildView(v);
   win.contentView.addChildView(sidebar);
   win.contentView.addChildView(topbar);
@@ -1156,6 +1166,8 @@ ipcMain.handle('habitab:share', (e, json: string) => sharePage(e.sender.id, json
 ipcMain.handle('habitab:speech', (e, json: string) => speechRequest(e.sender, json));
 ipcMain.on('habitab:marks', (e, list) => marksMoved(e.sender, list));
 ipcMain.on('habitab:draws', (e, draws: number) => manager?.drawReport(e.sender.id, draws));
+// Login fields of the pages (page-preload.ts), for the list of saved logins.
+ipcMain.on('habitab:login-field', (e, report) => autofill?.fieldReport(e.sender, e.senderFrame, report));
 
 function openSetup(): void {
   if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
@@ -1277,12 +1289,22 @@ app.whenReady().then(async () => {
   timeline = uiView('timeline.html');
   link = uiView('link.html');
   find = uiView('find.html');
+  autofillView = uiView('autofill.html');
+  autofill = new Autofill({ manager, view: () => autofillView, front: () => selected()?.active, layout, notice: showNotice, viewScale });
+  // A pick is the user's click in the list, with the real pointer there; the list view itself cannot pick (see autofill.ts).
+  autofillView.webContents.on('before-mouse-event', (_e, m) => { if (m.type === 'mouseDown' && m.button === 'left' && pointerIsAt(win, autofillView, m.x, m.y)) autofill.clickAt(m.y); });
+  manager.onPageKey = (tab, e, input) => autofill.key(tab, e, input);
+  manager.onPageGone = tab => autofill.forget(tab);
+  // A locked screen or a sleeping Mac: the next password needs Touch ID again.
+  const lockPasswords = () => { autofill.passwords.lock(); autofill.close(); };
+  powerMonitor.on('lock-screen', lockPasswords);
+  powerMonitor.on('suspend', lockPasswords);
   sidebar = uiView('sidebar.html');
   sidebar.webContents.on('did-finish-load', () => { for (const s of manager.sessions.values()) for (const t of s.tabs) if (t.thumb) manager.onThumb(t); });
   topbar = uiView('topbar.html');
   win.on('resize', layout);
   // Switching to another app ends automatic control; no need to wait for the countdown.
-  win.on('blur', () => manager.releaseAutoHolds());
+  win.on('blur', () => { manager.releaseAutoHolds(); autofill.blur(); });
   // Diagnostics: the window should only come to the front by the user's action.
   win.on('focus', () => {
     const recent = [...manager.sessions.values()].map(s => s.currentTool?.tool ?? (s.lastActivity && Date.now() - s.lastActivity < 3000 ? s.activity[0]?.tool : undefined)).filter(Boolean);
@@ -1315,7 +1337,7 @@ app.whenReady().then(async () => {
     fs.writeFileSync(paths.appPathFile, JSON.stringify({ exe: process.execPath, args, env: desktopEnv() }), { mode: 0o600 });
     if (!testControl) installDesktopEntry({ exe: process.execPath, args }, path.join(UI, 'icon.png'), paths.home);
   } catch (e: any) { log(`script install failed: ${e.message}`); }
-  if (process.env.HABITAB_TEST_CONTROL === '1') (await import('./test-control')).attach(manager, { win, select, layout, publish, upstreamUrl, action, quit: () => app.quit(), clipboard: () => lastClipboard, background: () => empty, errors: () => errors.map(e => e.message), annotating: () => annotating, annotateKept: () => annotateKept, findText: () => findOpen ? findText : null, lastShare: () => lastShare, speechResult: (text, final) => speech.fakeResult(text, final), speechLevel: level => speech.fakeLevel(level), speechPermission: (wait: boolean) => { fakeMicWaits = wait; if (!wait) { fakeMicAnswer?.(); fakeMicAnswer = undefined; } }, speechStall: (on: boolean) => speech.fakeStall(on), view: name => ({ sidebar, topbar, responsive, timeline, annotator, status, find, devtools: selected()?.devtools } as Record<string, WebContentsView | undefined>)[name] });
+  if (process.env.HABITAB_TEST_CONTROL === '1') (await import('./test-control')).attach(manager, { win, select, layout, publish, upstreamUrl, action, quit: () => app.quit(), clipboard: () => lastClipboard, background: () => empty, errors: () => errors.map(e => e.message), annotating: () => annotating, annotateKept: () => annotateKept, findText: () => findOpen ? findText : null, lastShare: () => lastShare, speechResult: (text, final) => speech.fakeResult(text, final), speechLevel: level => speech.fakeLevel(level), speechPermission: (wait: boolean) => { fakeMicWaits = wait; if (!wait) { fakeMicAnswer?.(); fakeMicAnswer = undefined; } }, speechStall: (on: boolean) => speech.fakeStall(on), autofill: () => autofill, view: name => ({ sidebar, topbar, responsive, timeline, annotator, status, find, autofill: autofillView, devtools: selected()?.devtools } as Record<string, WebContentsView | undefined>)[name] });
   log(`app ready, chromium ${process.versions.chrome}`);
   ready = true;
   if (pendingLink) openLink(pendingLink);
@@ -1377,6 +1399,7 @@ app.on('before-quit', e => {
     }
     quitting = true;
     speech.dispose();
+    autofill.passwords.dispose();
     await manager.save();
     manager.close();
     for (const s of manager.sessions.values()) s.proxy?.close();

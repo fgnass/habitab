@@ -444,6 +444,133 @@ if (window === window.top) {
   });
 }
 
+/**
+ * Login fields (autofill.ts): the field the focus goes to, when it is one,
+ * goes to the app with its place (and the text of a username field); the
+ * app shows the logins saved in Chrome below it. A fill from the app sets
+ * username and password like typing (input and change events), so
+ * frameworks see the values. Runs in this preload's world: the page does
+ * not see it. Top frame only.
+ */
+type LoginKind = 'username' | 'password';
+const fieldTokens = new WeakMap<HTMLInputElement, number>();
+let nextFieldToken = 1;
+let loginField: { el: HTMLInputElement; kind: LoginKind; token: number } | null = null;
+
+const shown = (el: HTMLInputElement) => {
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2 || !el.getClientRects().length) return false;
+  // Moved off the page (pages keep a hidden password field there for the browser).
+  if (r.right + scrollX <= 0 || r.bottom + scrollY <= 0) return false;
+  const style = getComputedStyle(el);
+  return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0.05;
+};
+const autocomplete = (el: HTMLInputElement) => (el.getAttribute('autocomplete') ?? '').toLowerCase();
+const isPassword = (el: HTMLInputElement) => el.type === 'password' && !autocomplete(el).includes('new-password');
+const isText = (el: HTMLInputElement) => ['text', 'email', 'tel'].includes(el.type);
+/** The inputs of the field's form (or of the document, without a form), in order, also inside open shadow roots. */
+function inputsAround(el: HTMLInputElement): HTMLInputElement[] {
+  const out: HTMLInputElement[] = [];
+  const walk = (root: Document | Element | ShadowRoot) => {
+    for (const x of root.querySelectorAll('*')) {
+      if (x instanceof HTMLInputElement && x.form === el.form) out.push(x);
+      if (x.shadowRoot) walk(x.shadowRoot);
+    }
+  };
+  walk(el.form ?? document);
+  return out;
+}
+/** The password field that belongs to a username field: the next one after it. */
+const passwordAfter = (el: HTMLInputElement) => { const all = inputsAround(el); return all.slice(all.indexOf(el) + 1).find(x => isPassword(x) && shown(x)); };
+/** The username field that belongs to a password field: the nearest text field before it (one marked "username" first). */
+function usernameBefore(el: HTMLInputElement): HTMLInputElement | undefined {
+  const all = inputsAround(el);
+  const before = all.slice(0, all.indexOf(el)).filter(x => isText(x) && shown(x) && !x.disabled && !x.readOnly).reverse();
+  return before.find(x => /username|email/.test(autocomplete(x))) ?? before[0];
+}
+/** A field for a one-time code (an authenticator app, a text message): not a login field. */
+function oneTimeCode(el: HTMLInputElement): boolean {
+  if (autocomplete(el).includes('one-time-code')) return true;
+  const named = `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') ?? ''}`.toLowerCase();
+  if (/otp|otc|totp|mfa|2fa|one.?time|verif|code|token|\bpin\b/.test(named)) return true;
+  return el.inputMode === 'numeric' && el.maxLength > 0 && el.maxLength <= 8;
+}
+function loginKind(el: unknown): LoginKind | null {
+  if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return null;
+  if (el.type === 'password') return isPassword(el) ? 'password' : null;
+  if (!isText(el)) return null;
+  const ac = autocomplete(el);
+  if (ac.includes('new-password')) return null;
+  if (/\b(username|webauthn)\b/.test(ac)) return 'username';
+  if (oneTimeCode(el)) return null;
+  if (passwordAfter(el)) return 'username';
+  // A form that asks for the username first, the password on its next page.
+  const named = `${el.name} ${el.id}`.toLowerCase();
+  return el.form && (el.type === 'email' || /user|login|email|account/.test(named)) ? 'username' : null;
+}
+/** The element with the focus, also inside shadow roots. */
+function focused(): Element | null {
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return el;
+}
+/**
+ * The user's own click or Tab key that moves the focus: only then the list
+ * opens. A focus the page sets itself (on its next step) opens nothing; ↓ does.
+ */
+let pressed: { el: EventTarget | 'Tab' | null; at: number } = { el: null, at: 0 };
+const PRESS_MS = 500;
+function reportField(moved = false, manual = false): void {
+  const f = loginField;
+  if (!f) return;
+  const r = f.el.getBoundingClientRect();
+  // A username field's text filters the list (like Chrome); a password never leaves the page.
+  ipcRenderer.send('habitab:login-field', { token: f.token, kind: f.kind, rect: { x: r.x, y: r.y, width: r.width, height: r.height }, ...(f.kind === 'username' ? { value: f.el.value } : {}), ...(moved ? { moved } : {}), ...(manual ? { manual } : {}) });
+}
+function fieldFocused(el: unknown): void {
+  const kind = loginKind(el);
+  if (!kind) { if (loginField) { loginField = null; ipcRenderer.send('habitab:login-field', null); } return; }
+  const input = el as HTMLInputElement;
+  let token = fieldTokens.get(input);
+  if (!token) fieldTokens.set(input, token = nextFieldToken++);
+  loginField = { el: input, kind, token };
+  const manual = Date.now() - pressed.at < PRESS_MS && (pressed.el === input || pressed.el === 'Tab');
+  reportField(false, manual);
+}
+function setValue(el: HTMLInputElement, value: string): void {
+  // The value setter of the prototype: frameworks that watch the element's own value property (React) see a change.
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+if (window === window.top) {
+  addEventListener('focusin', e => fieldFocused(e.composedPath()[0]), true);
+  addEventListener('focusout', () => queueMicrotask(() => { if (loginField && focused() !== loginField.el) { loginField = null; ipcRenderer.send('habitab:login-field', null); } }), true);
+  // A click in the field that has the focus opens the list again (the app checks it was the user's).
+  addEventListener('mousedown', e => {
+    if (!e.isTrusted) return;
+    const target = e.composedPath()[0];
+    pressed = { el: target, at: Date.now() };
+    if (loginField && target === loginField.el) setTimeout(() => reportField(false, true), 0);
+  }, true);
+  addEventListener('keydown', e => { if (e.isTrusted && e.key === 'Tab') pressed = { el: 'Tab', at: Date.now() }; }, true);
+  let moveFrame = 0;
+  const moved = () => { if (loginField && !moveFrame) moveFrame = requestAnimationFrame(() => { moveFrame = 0; reportField(true); }); };
+  addEventListener('scroll', moved, true);
+  // The user types into the username field: the list shows the logins that fit.
+  addEventListener('input', e => { if (loginField?.kind === 'username' && e.composedPath()[0] === loginField.el) reportField(true); }, true);
+  addEventListener('resize', moved);
+  ipcRenderer.on('habitab:autofill-fill', (_e, d: { token: number; username: string; password: string }) => {
+    const f = loginField;
+    if (!f || f.token !== d.token || !f.el.isConnected) return;
+    const user = f.kind === 'username' ? f.el : usernameBefore(f.el);
+    const pass = f.kind === 'password' ? f.el : passwordAfter(f.el);
+    if (user && d.username) setValue(user, d.username);
+    if (pass && shown(pass)) setValue(pass, d.password);
+  });
+}
+
 if (process.platform === 'darwin') {
   contextBridge.executeInMainWorld({ func: installShare, args: [secret, (json: string) => ipcRenderer.invoke('habitab:share', json)] });
 }

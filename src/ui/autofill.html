@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
+<link rel="stylesheet" href="style.css">
+<style>
+  /* Logins saved in Chrome, below a login field of the page (see autofill.ts). Sizes match BORDER, PAD, ROW, HEADER, FOOTER there: the app finds the row of a click by them. */
+  html, body { background: transparent; overflow: hidden; }
+  #panel { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bar); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  #list { flex: 1; min-height: 0; overflow: hidden; padding: 5px; }
+  .head { height: 24px; display: flex; align-items: flex-end; padding: 0 8px 4px; font-size: 11px; color: var(--text-3); }
+  .row { height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 8px; border-radius: 5px; }
+  .row:hover { background: var(--hover); }
+  .row.sel { background: var(--accent); color: #fff; }
+  .row.sel .meta { color: rgba(255, 255, 255, .8); }
+  .user { flex: 1; min-width: 0; }
+  .user.none { font-style: italic; color: var(--text-2); }
+  .meta { flex: none; max-width: 55%; font-size: 11px; color: var(--text-2); }
+  #foot { height: 26px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 13px; font-size: 11px; color: var(--text-3); border-top: 1px solid var(--border); }
+</style>
+<div id="panel">
+  <div id="list" role="listbox" aria-label="Saved logins"></div>
+  <div id="foot"><span data-icon="key-round" class="small"></span><span id="note">Passwords from Google Chrome</span></div>
+</div>
+<script src="icons.js"></script>
+<script src="autofill.js"></script>

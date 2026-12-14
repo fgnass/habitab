@@ -133,6 +133,9 @@ Habitab.app (Electron)
      note that it is an earlier state (after which step, when, which URL)
    • send element: the page's context menu has "Send Element to Agent…"; the
      marking overlay opens with the element under the pointer already marked
+   • passwords from Chrome (macOS): a click in a login field shows the
+     logins Google Chrome saved for the page, from all profiles; a pick
+     fills username and password (see [Passwords from Chrome](#passwords-from-chrome))
    • console errors (also uncaught exceptions and failed requests, as the
      console reports them) per tab, repeats counted, cleared by a new document;
      "3 errors" in the tab's row (thumbnails only: a red count on the thumbnail)
@@ -192,7 +195,7 @@ Running it again updates an existing installation.
 npm install
 npm start          # electron .
 npm run preview    # look at changes before installing: separate instance with demo projects (tests/integration/demo-site.mjs)
-npm run dist       # release/*/Habitab.app (ad-hoc signed)
+npm run dist       # release/*/Habitab.app (signed, see below)
 npm run dist:linux # release/linux-*-unpacked/
 ```
 
@@ -204,6 +207,14 @@ node node_modules/electron/install.js
 sudo chown root:root node_modules/electron/dist/chrome-sandbox
 sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
 ```
+
+`npm run dist` signs with the first Apple Development (or Developer ID)
+certificate in the keychain (`HABITAB_SIGN_IDENTITY` names another one): every
+part of the bundle with the hardened runtime (`scripts/sign.mjs`,
+`build/entitlements.*.plist`). macOS then keeps its permissions (microphone,
+local network, keychain) across updates. Without a certificate the app is
+signed ad-hoc as before, and passwords from Chrome are off. The build turns
+off two Electron fuses: `NODE_OPTIONS` and `--inspect` in the app.
 
 On startup the app creates the `habitab` command
 `~/Library/Application Support/Habitab/bin/habitab` (Linux: `~/.local/share/habitab/bin/habitab`)
@@ -282,6 +293,68 @@ Habitab shows that and does not invent one.
 
 Network: the app's debug port and the session proxies bind only to `127.0.0.1`. The socket is accessible only to your own user.
 
+## Passwords from Chrome
+
+A click in a login field (or ↓ in it) opens a list of the logins Google Chrome
+saved for the page: the page's own first, then those of other subdomains and
+of other ports on this computer under "Other sites", with the profile's name
+when there are several. Typing in the username field filters the list. A click
+or ↑/↓ and ↵ fills username and password; Esc closes the list. The first fill
+after a start, and after the screen was locked or the Mac slept, asks for
+Touch ID (or the Mac's password). The very first time, macOS also asks whether
+`passwords-helper` may use "Chrome Safe Storage" in the keychain: Always Allow
+is safe here, see below.
+
+How it works: Habitab reads Chrome's databases (`Login Data` and `Login Data
+For Account` of every profile in `~/Library/Application Support/Google/Chrome`)
+itself, read-only and while Chrome runs. The usernames are plain text there;
+the passwords are encrypted with Chrome's key in the keychain. Only a small
+helper (`src/passwords/passwords-helper.swift`) reads that key, and the key
+never leaves it: it decrypts the one password the user picked. Habitab never
+writes to Chrome's data and saves no passwords of its own.
+
+Who can get a password (the agent must not, without the user):
+
+- The helper reads the key only after Touch ID, and only for Habitab: its
+  parent process must be signed by the same team as the helper, with a bundle
+  that is unchanged on disk (a changed JavaScript file of the app fails), not
+  run as plain Node (`ELECTRON_RUN_AS_NODE`, as the browser bridge runs it) and
+  not with the test control. A helper started from a shell, or from Habitab's
+  binary as Node, gets no dialog at all. So "Always Allow" in the keychain
+  allows the helper only, not Habitab or any other program.
+- Habitab does not hold the key: after Touch ID, the helper decrypts on
+  Habitab's request until the screen locks or the Mac sleeps. Code that ran in
+  Habitab's main process could ask it, so the hardened runtime blocks
+  injected code and debuggers, and the fuses turn off `NODE_OPTIONS` and
+  `--inspect`.
+- The list opens only after the user's own click or key press in the tab.
+  Habitab tells them apart from CDP input (the agent's proxy, and any program
+  that connects to the app's own DevTools port): CDP key events never reach
+  the app's key handler, and a CDP click does not move the real pointer, so a
+  click counts only where the pointer is. A script's `focus()` opens nothing.
+- Only the user picks: with ↵, or a click with the real pointer in the list
+  (Habitab finds the row from the click's place; the list view has no way to
+  pick). A click in the first half second after the list opened does not count.
+- A password goes only to the top frame of the origin the list was made for,
+  into the field the user is in, and only into visible fields. A password saved
+  for https never goes to a plain http page (except on this computer). Logins
+  of other sites (another subdomain, another port) are never offered as the
+  page's own: an agent's server on `localhost:9999` shows the logins of
+  `localhost:3000` only under "Other sites".
+
+What stays possible:
+
+- After a fill, the values are in the page like typed ones. An agent that
+  reads the field sees them, as with Chrome's own autofill and DevTools.
+- A program that runs as you can change the files of Chrome or Habitab. A
+  changed Habitab gets nothing from the helper, unless it is signed again with
+  your certificate: then macOS asks for its key in the keychain, unless
+  `codesign` may always use it. Chrome's database is not protected either: a
+  login whose site was changed in the file shows up for that site, in Habitab
+  as in Chrome.
+- Touch ID protects against silent use. A dialog for "Habitab" that you did
+  not ask for (you did not pick a login) is a reason to cancel it.
+
 ## Tests
 
 ```bash
@@ -299,7 +372,9 @@ recognizer, `HABITAB_FAKE_SPEECH=1`), the window never takes focus, no Chrome pr
 exactly one Dock entry, session end,
 a crash of client, server and bridge, app restart, steps from CDP, feedback
 notes through the inbox, the Codex thread with its tool calls and feedback
-through the (fake) app-server daemon.
+through the (fake) app-server daemon, autofill of login fields with a fake
+Chrome folder (`HABITAB_CHROME_DIR`, `HABITAB_FAKE_CHROME_KEY`; test control
+only), also against clicks and keys through the app's own DevTools port.
 
 ## Limitations
 
@@ -334,7 +409,7 @@ through the (fake) app-server daemon.
 - Local network: Chromium's own prompt (Local Network Access) is off in
   Electron, so pages reach LAN addresses without asking. macOS still asks once
   per app (localhost is exempt). The permission is tied to the code signature:
-  after a rebuild of the ad-hoc signed app, LAN requests may fail with "No route
+  after a rebuild of an ad-hoc signed app, LAN requests may fail with "No route
   to host" and no dialog; turn Habitab off and on again in System Settings →
   Privacy & Security → Local Network.
 - Closing the window quits Habitab; it asks first only while an agent works
@@ -347,7 +422,13 @@ through the (fake) app-server daemon.
   shortcuts work). When an agent starts the app, it stays hidden until you open
   Habitab, as GNOME would give the new window the focus. Web Share, Web Speech
   and dictation are macOS only.
-- Windows: prepared, not tested. macOS: app ad-hoc signed, not notarized.
+- Passwords from Chrome: macOS only, read-only (Habitab does not save new
+  logins), form logins only (no HTTP authentication, passkeys, Android apps),
+  login fields in the top frame only (not in iframes). It needs the signed app
+  (`npm run dist` with a certificate) and the Xcode command line tools for the
+  helper; `npm start` has no Chrome passwords.
+- Windows: prepared, not tested. macOS: not notarized; ad-hoc signed without
+  a certificate.
 
 The earlier Swift version (headless + screencast) is in `archive/swift-headless/`.
 

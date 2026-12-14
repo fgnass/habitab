@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('habitab', {
   onFocusSearch: (cb: () => void) => ipcRenderer.on('focus-search', () => cb()),
   onThumb: (cb: (tabId: number, url: string | null) => void) => ipcRenderer.on('thumb', (_e, id, url) => cb(id, url)),
   action: (name: string, ...args: unknown[]) => ipcRenderer.invoke('action', name, ...args),
+  // The list of saved logins below a login field (autofill.html). It only shows them: a pick is the user's click, seen by the app.
+  onAutofill: (cb: (data: unknown) => void) => ipcRenderer.on('autofill', (_e, d) => cb(d)),
   setup: (op: string, ids?: string[]) => ipcRenderer.invoke('setup', op, ids),
   platform: process.platform,
   // Dictation (see speech.ts): events of a recognition until "end".

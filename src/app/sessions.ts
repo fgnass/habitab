@@ -13,6 +13,7 @@ import path from 'node:path';
 import { canPush, isSessionId, LineSocket, Message, SessionMeta } from '../shared/ipc';
 import { log, paths } from '../shared/paths';
 import { isAlive } from '../shared/platform';
+import { pointerIsAt } from './native-input';
 import { downloading, freeDownloadPath, type Download } from './downloads';
 import { prefs, setPrefs } from './prefs';
 import { SessionProxy } from './proxy';
@@ -91,6 +92,8 @@ export interface Tab {
   agentInputAt: number;
   /** Session's tool call count when the agent or the user last used this tab (see isActiveTab). */
   usedAt: number;
+  /** The user's last click or key press in the page: native input, not the agent's or other CDP input (see createTab). */
+  userInputAt?: number;
   /** The agent's debugger is paused in this tab, so WebAssembly runs at full speed. */
   debuggerPaused?: boolean;
   /** The tab's renderer process uses much CPU (see cpuCheck); `cpuSamples` counts towards a change. */
@@ -419,6 +422,10 @@ export class SessionManager {
   onAccessRequest: (s: Session, kind: SiteAccess, origin: string, types: ('video' | 'audio')[]) => Promise<boolean> = async () => false;
   /** Context menu "Send Element to Agent": the app opens the marking overlay on it (view coordinates). */
   onSendElement: (s: Session, tab: Tab, x: number, y: number) => void = () => {};
+  /** A key of a page before the page gets it (autofill list). */
+  onPageKey: (tab: Tab, e: Electron.Event, input: Electron.Input) => void = () => {};
+  /** A tab's document goes away (new document, closed tab). */
+  onPageGone: (tab: Tab) => void = () => {};
   private configured = new WeakSet<Electron.Session>();
   /** Set by a click in a page; cleared when the user leaves Habitab. */
   private pointerSinceFocus = false;
@@ -786,7 +793,11 @@ export class SessionManager {
       this.onChange();
     });
     // A new document starts with no problems, like the console without "Preserve log".
-    wc.on('did-start-navigation', e => { if (e.isMainFrame && !e.isSameDocument && tab.problems.length) { tab.problems = []; this.onChange(); } });
+    wc.on('did-start-navigation', e => {
+      if (!e.isMainFrame || e.isSameDocument) return;
+      this.onPageGone(tab);
+      if (tab.problems.length) { tab.problems = []; this.onChange(); }
+    });
     // What the console shows as an error, no more (not cache misses or cancelled loads).
     wc.on('console-message', e => {
       if (e.level === 'error') this.addProblem(wc.id, { text: e.message, source: e.sourceId ? `${e.sourceId}:${e.lineNumber}` : undefined });
@@ -799,6 +810,12 @@ export class SessionManager {
     wc.on('context-menu', (_e, params) => this.contextMenu(s, tab, params));
     wc.on('found-in-page', (_e, r) => { if (r.finalUpdate) { tab.find = { active: r.activeMatchOrdinal, matches: r.matches }; this.onChange(); } });
     wc.on('input-event', (_e, input) => this.pageInput(s, tab, input.type));
+    // The user's own clicks and key presses (not the agent's, not CDP's at all; see native-input.ts).
+    wc.on('before-mouse-event', (_e, m) => { if (m.type === 'mouseDown' && !this.agentInputBusy(tab) && pointerIsAt(this.win, view, m.x, m.y)) tab.userInputAt = Date.now(); });
+    wc.on('before-input-event', (e, input) => {
+      if (input.type === 'keyDown' && !this.agentInputBusy(tab)) tab.userInputAt = Date.now();
+      this.onPageKey(tab, e, input);
+    });
     wc.on('destroyed', () => this.tabGone(s, tab));
     // Chromium's own hang monitor (input without answer); hangCheck also finds pages without input.
     wc.on('unresponsive', () => { tab.hungSince ??= Date.now(); this.onChange(); });
@@ -991,6 +1008,7 @@ export class SessionManager {
   private tabGone(s: Session, tab: Tab): void {
     if (tab.closed) return;
     tab.closed = true;
+    this.onPageGone(tab);
     s.tabs = s.tabs.filter(t => t !== tab);
     clearTimeout(tab.thumbTimer);
     // The tab's timeline goes with it.
@@ -1608,15 +1626,23 @@ export class SessionManager {
     const keep = type === 'mouseWheel' || type === 'gestureScrollBegin';
     if (!start && !keep) return;
     this.thumbSoon(s, 1500, tab);
-    const since = Date.now() - tab.agentInputAt;
-    // A stuck counter (lost answer) stops counting after 10 s.
-    if ((tab.agentInputs > 0 && since < 10_000) || since < 500) return;
+    if (this.agentInputBusy(tab)) return;
     this.used(s, tab);
     if (this.pausesDebugger(s)) void this.pauseDebugger(s, tab, true);
     if (pointer) this.pointerSinceFocus = true;
     if (tab.own) this.interaction(s);
     else this.userInput(s, start, tab);
   }
+
+  /** Agent input (through the CDP proxy) is in flight in the tab, or ended a moment ago: input now is the agent's. */
+  agentInputBusy(tab: Tab): boolean {
+    const since = Date.now() - tab.agentInputAt;
+    // A stuck counter (lost answer) stops counting after 10 s.
+    return (tab.agentInputs > 0 && since < 10_000) || since < 500;
+  }
+
+  /** When the user last clicked or pressed a key in the tab's page (0: never). */
+  userInputAt(tab: Tab): number { return tab.userInputAt ?? 0; }
 
   /**
    * The user acts in a session: control goes to the user until a pause. With

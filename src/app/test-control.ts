@@ -1,10 +1,12 @@
 // Test control channel (HABITAB_TEST_CONTROL=1): stdin commands, JSON on stdout.
 import readline from 'node:readline';
 import type { BaseWindow, WebContentsView } from 'electron';
+import type { Autofill } from './autofill';
 import type { SessionManager } from './sessions';
+import { testInput } from './native-input';
 import { uiState } from './ui-state';
 
-export function attach(m: SessionManager, ui: { win: BaseWindow; select: (id: string, tab?: number) => void; layout: () => void; publish: () => void; upstreamUrl: () => string; action: (name: string, ...args: any[]) => Promise<unknown>; quit: () => void; clipboard: () => string; background: () => WebContentsView; errors: () => string[]; annotating: () => boolean; annotateKept: () => number; findText: () => string | null; lastShare: () => unknown; view: (name: string) => WebContentsView | undefined; speechResult: (text: string, final: boolean) => boolean; speechLevel: (level: number) => boolean; speechPermission: (wait: boolean) => void; speechStall: (on: boolean) => void }): void {
+export function attach(m: SessionManager, ui: { win: BaseWindow; select: (id: string, tab?: number) => void; layout: () => void; publish: () => void; upstreamUrl: () => string; action: (name: string, ...args: any[]) => Promise<unknown>; quit: () => void; clipboard: () => string; background: () => WebContentsView; errors: () => string[]; annotating: () => boolean; annotateKept: () => number; findText: () => string | null; lastShare: () => unknown; view: (name: string) => WebContentsView | undefined; speechResult: (text: string, final: boolean) => boolean; speechLevel: (level: number) => boolean; speechPermission: (wait: boolean) => void; speechStall: (on: boolean) => void; autofill: () => Autofill }): void {
   const out = (o: object) => process.stdout.write(JSON.stringify({ ...o, at: Date.now() }) + '\n');
   out({ ready: true, chrome: process.versions.chrome, upstream: ui.upstreamUrl() });
   // The window must never take focus on its own (agents work in the background).
@@ -13,6 +15,8 @@ export function attach(m: SessionManager, ui: { win: BaseWindow; select: (id: st
   const view = (name: string) => name === 'page' ? m.sessions.get(m.selected ?? '')?.active?.view : ui.view(name);
   readline.createInterface({ input: process.stdin }).on('line', line => {
     const [cmd, id, arg, ...rest] = line.trim().split(/\s+/);
+    // The test's input events stand for the user's (the hidden window has no pointer).
+    if (/^user/.test(cmd)) testInput();
     const s = id ? m.sessions.get(id) : undefined;
     try {
       if (cmd === 'state') out({ state: { ...uiState(m), clipboard: ui.clipboard(), errors: ui.errors(), annotating: ui.annotating(), annotateKept: ui.annotateKept(), findText: ui.findText(), lastShare: ui.lastShare() } });
@@ -46,6 +50,12 @@ export function attach(m: SessionManager, ui: { win: BaseWindow; select: (id: st
       }
       // A user's scroll wheel at (x, y): `userscroll <id> x y dy` (dy > 0 scrolls down).
       else if (cmd === 'userscroll' && s?.active) s.active.view.webContents.sendInputEvent({ type: 'mouseWheel', x: Number(arg), y: Number(rest[0]), deltaX: 0, deltaY: -Number(rest[1]) });
+      // A user's key press in the page: `userpress <id> <key>` (e.g. ArrowDown, Enter, Escape).
+      else if (cmd === 'userpress' && s?.active) {
+        for (const type of ['rawKeyDown', 'keyUp'] as const) s.active.view.webContents.sendInputEvent({ type, keyCode: arg });
+      }
+      // The list of saved logins: what it shows, and where its rows are (click one with `usermouse autofill down 20 <y>`).
+      else if (cmd === 'autofill') out({ autofill: ui.autofill().testState() });
       else if (cmd === 'userkey' && s?.active) {
         for (const type of ['rawKeyDown', 'keyUp'] as const) s.active.view.webContents.sendInputEvent({ type, keyCode: 'Tab', modifiers: ['meta'] });
       }
