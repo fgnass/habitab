@@ -5,6 +5,11 @@ import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const PRIVATE_ID = 1_000_000_000;
+/** A screenshot without an answer from Chromium for this long gets an error (the page draws no frames). */
+const SHOT_TIMEOUT_MS = Number(process.env.HABITAB_SHOT_TIMEOUT_MS) || 15_000;
+
+/** A screenshot of a tab on its way: `end` runs when it has its answer; `late` tells that the client got an error instead. */
+type Shot = { end: () => void; late: () => boolean };
 
 /**
  * Debugger settings a client makes once per CDP session. They are replayed
@@ -169,8 +174,8 @@ export class SessionProxy {
       answers.set(id, resolve);
       toUpstream({ id, method, params, sessionId });
     });
-    /** Takes a screenshot of a tab for the client; `end` runs when it has its answer. */
-    const capture = async (msg: any, page: string, end?: () => void) => {
+    /** Takes a screenshot of a tab for the client. */
+    const capture = async (msg: any, page: string, shot?: Shot) => {
       const { id, params = {}, sessionId } = msg;
       // A page shown smaller (emulation scale): the agent's session knows
       // nothing of the scale and would capture the smaller view. The app's
@@ -178,10 +183,11 @@ export class SessionProxy {
       if (ownSessions.get(sessionId) === page && h.inputScale(page) !== 1) {
         try {
           const r = await h.screenshot(page, params);
-          if (r) { end?.(); return reply(id, r, sessionId); }
-        } catch (e: any) { end?.(); return fail(id, String(e?.message ?? e), sessionId); }
+          if (r) { shot?.end(); if (!shot?.late()) reply(id, r, sessionId); return; }
+        } catch (e: any) { shot?.end(); if (!shot?.late()) fail(id, String(e?.message ?? e), sessionId); return; }
       }
-      if (end) filters.set(id, m => { end(); return m; });
+      // A late picture: the client already has its error.
+      if (shot) filters.set(id, m => { shot.end(); return shot.late() ? undefined : m; });
       toUpstream(msg);
     };
     const switchDebugger = async (targetId: string, on: boolean) => {
@@ -211,8 +217,10 @@ export class SessionProxy {
       if (msg.id !== undefined) {
         const f = filters.get(msg.id);
         filters.delete(msg.id);
+        const out = f ? f(msg) : msg;
+        if (out === undefined) return; // answered already
         h.agentReply?.(key(msg.id), msg.error?.message);
-        return toClient(f ? f(msg) : msg);
+        return toClient(out);
       }
       const p = msg.params ?? {};
       switch (msg.method) {
@@ -311,10 +319,20 @@ export class SessionProxy {
         // tries again, with or without fullPage. So: one screenshot at a time
         // per tab; the next one waits for the answer of the one before. Other
         // commands go on.
+        // A tab that draws no frames never answers. After SHOT_TIMEOUT_MS
+        // the client gets an error that tells why, instead of waiting for
+        // its own timeout. The next screenshot still waits for Chromium's
+        // answer (see above); one that waited too long is never sent.
         const before = this.shots.get(page);
+        let late = false;
+        const timer = setTimeout(() => {
+          late = true;
+          fail(id, `Habitab got no picture of this page within ${Math.round(SHOT_TIMEOUT_MS / 1000)} s: the page draws no new frames (it may be busy, or its tab cannot render right now). Wait a moment and try again. If it keeps failing, ask the user to look at the tab in Habitab.`, sessionId);
+        }, SHOT_TIMEOUT_MS);
         let end!: () => void;
         const mine = new Promise<void>(resolve => {
           end = () => {
+            clearTimeout(timer);
             resolve();
             openShots.get(page)?.delete(end);
             if (this.shots.get(page) === mine) this.shots.delete(page);
@@ -323,8 +341,9 @@ export class SessionProxy {
         this.shots.set(page, mine);
         if (!openShots.has(page)) openShots.set(page, new Set());
         openShots.get(page)!.add(end);
-        if (!before) return capture(msg, page, end);
-        void before.then(() => capture(msg, page, end));
+        const shot: Shot = { end, late: () => late };
+        if (!before) return capture(msg, page, shot);
+        void before.then(() => late ? end() : capture(msg, page, shot));
         return;
       }
 

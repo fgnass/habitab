@@ -28,6 +28,7 @@ const env = bridgeEnv(tmp, {
   // heavy page of the GPU test is paused after the load per tab was checked.
   HABITAB_GPU_BUSY_MS: '150',
   HABITAB_HANG_STOP_MS: '6000',
+  HABITAB_SHOT_TIMEOUT_MS: '5000',
   HABITAB_CLOSE_TIMEOUT_MS: '500',
 });
 // Fake Claude Code inbox socket (cross-session messaging): feedback notes arrive here.
@@ -241,6 +242,53 @@ check(par.every(r => !r.isError), 'parallel screenshots in visible and hidden se
   check(y2 === 2000 && px2?.[0] === 120, 'after them the page shows where it is scrolled to (mixed)', JSON.stringify({ scrollY: y2, pixel: px2, expected: [120, 135, 128] }));
   ws.close();
   await sc.close();
+}
+
+// A minimized window (macOS) draws no new page: a tab that loaded one there
+// gave no frames, and the agent's screenshots waited until the user showed
+// Habitab again. Meanwhile its pages render in an invisible stand-in window.
+if (process.platform === 'darwin') {
+  const mc = client('minimized');
+  await mc.initialize();
+  const mp = await pageId(mc);
+  await mc.tool('navigate_page', { pageId: mp, url: `${base}/linked` });
+  const minimized = async on => {
+    const n = events.length;
+    await control(on ? 'minimize' : 'minimize off');
+    for (let i = 0; i < 60; i++) { const e = events.slice(n).find(x => 'minimized' in x); if (e) return e.minimized; await sleep(100); }
+  };
+  check(await minimized(true) === true, 'minimized window: the window is minimized');
+  await mc.tool('navigate_page', { pageId: mp, url: `${base}/bands` });
+  const t = Date.now();
+  const r = await Promise.race([mc.tool('take_screenshot', { pageId: mp }), sleep(10000).then(() => ({ isError: true, text: 'TIMEOUT' }))]);
+  check(!r.isError, 'minimized window: a screenshot after a navigation', `${Date.now() - t} ms ${r.isError ? r.text.slice(0, 160) : ''}`);
+  check(await minimized(false) === false, 'minimized window: the window is back');
+  // The page is in the window again, at its place: the top band of /bands is rgb(0, 255, 128).
+  const ms = await sessionOf(mc);
+  await control(`select ${ms.id}`);
+  await sleep(500);
+  const n = events.length;
+  await control(`pixel ${ms.id} 100 10`);
+  let px;
+  for (let i = 0; i < 50 && !px; i++) { px = events.slice(n).find(e => 'pixel' in e)?.pixel; if (!px) await sleep(100); }
+  check(px?.[1] >= 250 && px?.[0] <= 5, 'minimized window: afterwards the page shows in the window again', JSON.stringify(px));
+  const r2 = await Promise.race([mc.tool('take_screenshot', { pageId: mp }), sleep(10000).then(() => ({ isError: true, text: 'TIMEOUT' }))]);
+  check(!r2.isError, 'minimized window: screenshots afterwards', r2.isError ? r2.text.slice(0, 160) : '');
+  await mc.close();
+}
+
+// A page that draws no frames (its JavaScript is stuck) never gives a
+// picture: the agent gets an error that tells why, after
+// HABITAB_SHOT_TIMEOUT_MS, and not only at its own timeout.
+{ const hc = client('no-frames');
+  await hc.initialize();
+  const hp = await pageId(hc);
+  await hc.tool('navigate_page', { pageId: hp, url: `${base}/hang` });
+  await sleep(3500);
+  const t = Date.now();
+  const r = await Promise.race([hc.tool('take_screenshot', { pageId: hp }), sleep(20000).then(() => ({ isError: true, text: 'TIMEOUT' }))]);
+  check(r.isError && r.text.includes('no picture of this page') && Date.now() - t < 9000, 'a screenshot without frames ends with an error that tells why', `${Date.now() - t} ms ${r.text.slice(0, 160)}`);
+  await hc.close();
 }
 
 // new_page / close_page and popups with opener

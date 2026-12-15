@@ -26,6 +26,13 @@ export function attach(m: SessionManager, ui: { win: BaseWindow; select: (id: st
         out({ bounds: v ? v.getBounds() : ui.win.getContentBounds() });
       }
       else if (cmd === 'resize') ui.win.setContentSize(Number(id), Number(arg));
+      // Like the user's minimize (`minimize off`: restore without focus); answers when the window is there.
+      else if (cmd === 'minimize') {
+        if (id === 'off') { ui.win.restore(); ui.win.blur(); } else ui.win.minimize();
+        const end = Date.now() + 5000;
+        const wait = () => ui.win.isMinimized() === (id !== 'off') || Date.now() > end ? out({ minimized: ui.win.isMinimized() }) : setTimeout(wait, 50);
+        wait();
+      }
       // The native window id (macOS: CGWindowID), e.g. for `screencapture -l` without focusing the window.
       else if (cmd === 'windowid') out({ windowId: ui.win.getMediaSourceId() });
       else if (cmd === 'select' && s) ui.select(s.id, arg ? Number(arg) : undefined);

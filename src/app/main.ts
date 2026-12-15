@@ -71,6 +71,15 @@ process.on('uncaughtException', e => reportError('uncaughtException', e));
 process.on('unhandledRejection', e => reportError('unhandledRejection', e));
 
 let win: BaseWindow;
+/**
+ * macOS: a minimized window draws no new page. A tab that loads a page
+ * there gives no frames, and the agent's screenshots of it wait until the
+ * user shows the window again. While the window is minimized, the pages
+ * live in a stand-in window of the same size: invisible, it ignores the
+ * mouse and never takes the focus, so it renders unseen.
+ */
+let standIn: BaseWindow | undefined;
+let parked = false;
 let sidebar: WebContentsView, topbar: WebContentsView, empty: WebContentsView, responsive: WebContentsView, splitter: WebContentsView, annotator: WebContentsView, status: WebContentsView, timeline: WebContentsView, link: WebContentsView, find: WebContentsView, autofillView: WebContentsView;
 /** The list of logins saved in Chrome below a login field of the page. */
 let autofill: Autofill;
@@ -162,6 +171,7 @@ function layout(): void {
   // selected tab is on top. A view that is hidden or removed stops
   // producing frames, and the agent's screenshots would hang.
   const order: WebContentsView[] = [];
+  const pages = new Set<WebContentsView>();
   let framesChanged = false;
   for (const s of manager.sessions.values()) {
     const isSel = s === selected;
@@ -190,6 +200,7 @@ function layout(): void {
         t.view.setBounds({ ...area, width: pageWidth });
       }
       t.view.setVisible(true);
+      pages.add(t.view);
       if (!(isSel && t === s.active)) order.push(t.view);
     }
     if (s.devtools && !s.devtools.webContents.isDestroyed()) {
@@ -280,11 +291,37 @@ function layout(): void {
   autofillView.setVisible(!!fillBounds);
   autofillView.setBounds(fillBounds ?? { x: 0, y: 0, width: 1, height: 1 });
   order.push(autofillView);
-  for (const v of order) if (v.webContents && !v.webContents.isDestroyed()) win.contentView.addChildView(v);
+  for (const v of order) if (v.webContents && !v.webContents.isDestroyed()) (parked && pages.has(v) ? standIn! : win).contentView.addChildView(v);
   win.contentView.addChildView(sidebar);
   win.contentView.addChildView(topbar);
   // The resize handles (in the background view) follow the emulated page.
   if (framesChanged) publish();
+}
+
+/** The minimized window's pages go to the stand-in window (see standIn). */
+function park(): void {
+  if (parked || quitting) return;
+  if (!standIn || standIn.isDestroyed()) {
+    standIn = new BaseWindow({ show: false, frame: false, hasShadow: false, focusable: false, skipTaskbar: true, hiddenInMissionControl: true, title: 'Habitab' });
+    standIn.excludedFromShownWindowsMenu = true;
+    standIn.setOpacity(0);
+    standIn.setIgnoreMouseEvents(true);
+  }
+  standIn.setContentBounds(win.getContentBounds());
+  standIn.showInactive();
+  parked = true;
+  layout();
+}
+
+/** The window is back: its pages come home from the stand-in window. */
+function unpark(): void {
+  if (!parked) return;
+  parked = false;
+  if (standIn && !standIn.isDestroyed()) {
+    for (const v of [...standIn.contentView.children]) standIn.contentView.removeChildView(v);
+    standIn.hide();
+  }
+  layout();
 }
 
 let publishTimer: NodeJS.Timeout | undefined;
@@ -1303,6 +1340,10 @@ app.whenReady().then(async () => {
   sidebar.webContents.on('did-finish-load', () => { for (const s of manager.sessions.values()) for (const t of s.tabs) if (t.thumb) manager.onThumb(t); });
   topbar = uiView('topbar.html');
   win.on('resize', layout);
+  if (process.platform === 'darwin') {
+    win.on('minimize', park);
+    win.on('restore', unpark);
+  }
   // Switching to another app ends automatic control; no need to wait for the countdown.
   win.on('blur', () => { manager.releaseAutoHolds(); autofill.blur(); });
   // Diagnostics: the window should only come to the front by the user's action.
